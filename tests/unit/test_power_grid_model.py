@@ -18,9 +18,12 @@ from power_grid_model import (
     ComponentAttributeFilterOptions,
     ComponentType as CT,
     DatasetType as DT,
+    FaultPhase,
+    FaultType,
     LoadGenType,
     MeasuredTerminalType,
     PowerGridModel,
+    ShortCircuitVoltageScaling,
     initialize_array,
     power_grid_meta_data,
 )
@@ -650,3 +653,103 @@ def test_irrelevant_components__short_circuit(input_data__irrelevant_components_
     assert CT.transformer_tap_regulator not in result
     assert CT.sym_voltage_sensor not in result
     assert CT.sym_current_sensor not in result
+
+
+@pytest.mark.parametrize("u_rated", [400.0, 20e3])
+@pytest.mark.parametrize("z01_ratio", [0.6, 1.0, 1.2, 2.5])
+@pytest.mark.parametrize(
+    "voltage_scaling",
+    [ShortCircuitVoltageScaling.minimum, ShortCircuitVoltageScaling.maximum],
+)
+@pytest.mark.parametrize(
+    ("fault_type", "fault_phase"),
+    [
+        (FaultType.single_phase_to_ground, FaultPhase.a),
+        (FaultType.two_phase_to_ground, FaultPhase.bc),
+        (FaultType.three_phase, FaultPhase.abc),
+        (FaultType.two_phase, FaultPhase.bc),
+    ],
+)
+def test_short_circuit_bolted_fault_at_source_node_z01_ratio(
+    u_rated: float,
+    z01_ratio: float,
+    voltage_scaling: ShortCircuitVoltageScaling,
+    fault_type: FaultType,
+    fault_phase: FaultPhase,
+):
+    node = initialize_array(DT.input, CT.node, 2)
+    node[AT.id] = [1, 2]
+    node[AT.u_rated] = u_rated
+
+    line = initialize_array(DT.input, CT.line, 1)
+    line[AT.id] = 10
+    line[AT.from_node] = 1
+    line[AT.to_node] = 2
+    line[AT.from_status] = 1
+    line[AT.to_status] = 1
+    line[AT.r1] = 0.25
+    line[AT.x1] = 0.22
+    line[AT.c1] = 0.0
+    line[AT.tan1] = 0.0
+    line[AT.r0] = 0.8
+    line[AT.x0] = 0.7
+    line[AT.c0] = 0.0
+    line[AT.tan0] = 0.0
+    line[AT.i_n] = 1e3
+
+    sk = 400e6
+    rx_ratio = 0.1
+    source = initialize_array(DT.input, CT.source, 1)
+    source[AT.id] = 20
+    source[AT.node] = 1
+    source[AT.status] = 1
+    source[AT.u_ref] = 1.0
+    source[AT.u_ref_angle] = 0.0
+    source[AT.sk] = sk
+    source[AT.rx_ratio] = rx_ratio
+    source[AT.z01_ratio] = z01_ratio
+
+    def run_sc(r_f: float):
+        fault = initialize_array(DT.input, CT.fault, 1)
+        fault[AT.id] = 30
+        fault[AT.status] = 1
+        fault[AT.fault_object] = 1
+        fault[AT.fault_type] = fault_type
+        fault[AT.fault_phase] = fault_phase
+        fault[AT.r_f] = r_f
+        fault[AT.x_f] = 0.0
+        model = PowerGridModel({CT.node: node, CT.line: line, CT.source: source, CT.fault: fault})
+        return model.calculate_short_circuit(short_circuit_voltage_scaling=voltage_scaling)
+
+    bolted_out = run_sc(0.0)
+    near_bolted_out = run_sc(1e-9)
+
+    i_k3 = sk / (np.sqrt(3.0) * u_rated)
+    a = np.exp(2j * np.pi / 3.0)
+    if fault_type == FaultType.three_phase:
+        expected_i_f = np.array([i_k3, i_k3, i_k3])
+    elif fault_type == FaultType.two_phase:
+        i_k2 = (np.sqrt(3.0) / 2.0) * i_k3
+        expected_i_f = np.array([0.0, i_k2, i_k2])
+    elif fault_type == FaultType.single_phase_to_ground:
+        expected_i_f = np.array([i_k3 * 3.0 / (2.0 + z01_ratio), 0.0, 0.0])
+    else:
+        assert fault_type == FaultType.two_phase_to_ground
+        i1 = (1.0 + z01_ratio) / (1.0 + 2.0 * z01_ratio)
+        i0 = -1.0 / (1.0 + 2.0 * z01_ratio)
+        i2 = -z01_ratio / (1.0 + 2.0 * z01_ratio)
+        expected_i_f = i_k3 * np.abs(
+            np.array(
+                [
+                    i0 + i1 + i2,
+                    i0 + i1 * (a**2) + i2 * a,
+                    i0 + i1 * a + i2 * (a**2),
+                ]
+            )
+        )
+
+    np.testing.assert_allclose(bolted_out[CT.fault][AT.i_f][0], expected_i_f, rtol=1e-12, atol=1e-9)
+    np.testing.assert_allclose(bolted_out[CT.source][AT.i][0], expected_i_f, rtol=1e-12, atol=1e-9)
+    np.testing.assert_allclose(
+        bolted_out[CT.fault][AT.i_f][0], near_bolted_out[CT.fault][AT.i_f][0], rtol=1e-5, atol=1e-4
+    )

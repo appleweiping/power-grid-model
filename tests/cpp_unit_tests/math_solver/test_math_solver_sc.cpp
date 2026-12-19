@@ -505,4 +505,152 @@ TEST_CASE("Short circuit source admittance follows the voltage factor") {
     CHECK(cabs(maximum_output.fault[0].i_fault - high_voltage_minimum_output.fault[0].i_fault) < numerical_tolerance);
 }
 
+TEST_CASE("Short circuit fault on source bus with unequal zero-sequence impedance") {
+    MathModelTopology topology;
+    topology.slack_bus = 0;
+    topology.phase_shift = {0.0};
+    topology.sources_per_bus = {from_sparse, {0, 1}};
+    topology.shunts_per_bus = {from_sparse, {0, 0}};
+    topology.load_gens_per_bus = {from_sparse, {0, 0}};
+    DenseGroupedIdxVector const single_fault_bus = {from_sparse, {0, 1}};
+    DenseGroupedIdxVector const double_fault_bus = {from_sparse, {0, 2}};
+
+    DoubleComplex const y1{10.0 - 50.0i};
+    DoubleComplex const z1_unscaled{1.0 / y1};
+    DoubleComplex const solid_fault_admittance{std::numeric_limits<double>::infinity(),
+                                               std::numeric_limits<double>::infinity()};
+    DoubleComplex const finite_fault_admittance{2.0 - 4.0i};
+    DoubleComplex const z_fault{1.0 / finite_fault_admittance};
+
+    auto const run_all_combinations = [&](auto const& test_fn) {
+        for (double const z01_ratio : {0.6, 1.2}) {
+            DoubleComplex const z0_unscaled = z01_ratio * z1_unscaled;
+            MathModelParam<asymmetric_t> parameters;
+            parameters.source_param = {SourceCalcParam{.y1 = y1, .y0 = y1 / z01_ratio}};
+
+            YBus<asymmetric_t> const y_bus{topology, std::move(parameters)};
+            ShortCircuitSolver<asymmetric_t> solver{y_bus, topology};
+
+            for (double const voltage_factor : {0.95, 1.0, 1.1}) {
+                DoubleComplex const z1 = voltage_factor * z1_unscaled;
+                DoubleComplex const z0 = voltage_factor * z0_unscaled;
+                ComplexValue<asymmetric_t> const e_source{voltage_factor};
+                DoubleComplex const z_self = (2.0 * z1 + z0) / 3.0;
+                DoubleComplex const z_mutual = (z0 - z1) / 3.0;
+                auto const calc_u_bus = [&](ComplexValue<asymmetric_t> const& i_total) -> ComplexValue<asymmetric_t> {
+                    ComplexValue<asymmetric_t> const u_drop{
+                        i_total(0) * z_self + (i_total(1) + i_total(2)) * z_mutual,
+                        i_total(1) * z_self + (i_total(0) + i_total(2)) * z_mutual,
+                        i_total(2) * z_self + (i_total(0) + i_total(1)) * z_mutual,
+                    };
+                    return e_source - u_drop;
+                };
+                test_fn(y_bus, solver, voltage_factor, z1, z0, calc_u_bus);
+            }
+        }
+    };
+
+    SUBCASE("Single phase to ground solid and parallel faults") {
+        run_all_combinations([&](auto const& y_bus, auto& solver, double voltage_factor, DoubleComplex const& z1,
+                                 DoubleComplex const& z0, auto const& calc_u_bus) {
+            DoubleComplex const i_seq = voltage_factor / (2.0 * z1 + z0);
+            ComplexValue<asymmetric_t> const expected_i{3.0 * i_seq, 0.0, 0.0};
+            ComplexValue<asymmetric_t> const expected_u = calc_u_bus(expected_i);
+
+            auto const single_input = create_sc_test_input(single_phase_to_ground, FaultPhase::a,
+                                                           solid_fault_admittance, voltage_factor, single_fault_bus);
+            auto const single_output = solver.run_short_circuit(y_bus, single_input);
+            check_close<asymmetric_t>(single_output.u_bus[0], expected_u);
+            check_close<asymmetric_t>(single_output.fault[0].i_fault, expected_i);
+            check_close<asymmetric_t>(single_output.source[0].i, expected_i);
+
+            ShortCircuitInput double_input;
+            double_input.source = {voltage_factor};
+            double_input.fault_buses = double_fault_bus;
+            double_input.faults = {
+                {.y_fault = solid_fault_admittance, .fault_type = single_phase_to_ground, .fault_phase = FaultPhase::a},
+                {.y_fault = solid_fault_admittance, .fault_type = single_phase_to_ground, .fault_phase = FaultPhase::a},
+            };
+            auto const double_output = solver.run_short_circuit(y_bus, double_input);
+            check_close<asymmetric_t>(double_output.u_bus[0], expected_u);
+            check_close<asymmetric_t>(double_output.fault[0].i_fault, 0.5 * expected_i);
+            check_close<asymmetric_t>(double_output.fault[1].i_fault, 0.5 * expected_i);
+            check_close<asymmetric_t>(double_output.source[0].i, expected_i);
+        });
+    }
+
+    SUBCASE("Single phase to ground with finite fault impedance") {
+        run_all_combinations([&](auto const& y_bus, auto& solver, double voltage_factor, DoubleComplex const& z1,
+                                 DoubleComplex const& z0, auto const& calc_u_bus) {
+            DoubleComplex const i_seq = voltage_factor / (2.0 * z1 + z0 + 3.0 * z_fault);
+            ComplexValue<asymmetric_t> const expected_i{3.0 * i_seq, 0.0, 0.0};
+            ComplexValue<asymmetric_t> const expected_u = calc_u_bus(expected_i);
+
+            auto const input = create_sc_test_input(single_phase_to_ground, FaultPhase::a, finite_fault_admittance,
+                                                    voltage_factor, single_fault_bus);
+            auto const output = solver.run_short_circuit(y_bus, input);
+            check_close<asymmetric_t>(output.u_bus[0], expected_u);
+            check_close<asymmetric_t>(output.fault[0].i_fault, expected_i);
+            check_close<asymmetric_t>(output.source[0].i, expected_i);
+        });
+    }
+
+    SUBCASE("Two phase to ground solid and parallel faults") {
+        run_all_combinations([&](auto const& y_bus, auto& solver, double voltage_factor, DoubleComplex const& z1,
+                                 DoubleComplex const& z0, auto const& calc_u_bus) {
+            DoubleComplex const i1 = voltage_factor / (z1 + (z1 * z0) / (z1 + z0));
+            DoubleComplex const i0 = -i1 * z1 / (z1 + z0);
+            DoubleComplex const i2 = -i1 * z0 / (z1 + z0);
+            ComplexValue<asymmetric_t> const expected_i{
+                i0 + i1 + i2,
+                i0 + i1 * a * a + i2 * a,
+                i0 + i1 * a + i2 * a * a,
+            };
+            ComplexValue<asymmetric_t> const expected_u = calc_u_bus(expected_i);
+
+            auto const single_input = create_sc_test_input(two_phase_to_ground, FaultPhase::bc, solid_fault_admittance,
+                                                           voltage_factor, single_fault_bus);
+            auto const single_output = solver.run_short_circuit(y_bus, single_input);
+            check_close<asymmetric_t>(single_output.u_bus[0], expected_u);
+            check_close<asymmetric_t>(single_output.fault[0].i_fault, expected_i);
+            check_close<asymmetric_t>(single_output.source[0].i, expected_i);
+
+            ShortCircuitInput double_input;
+            double_input.source = {voltage_factor};
+            double_input.fault_buses = double_fault_bus;
+            double_input.faults = {
+                {.y_fault = solid_fault_admittance, .fault_type = two_phase_to_ground, .fault_phase = FaultPhase::bc},
+                {.y_fault = solid_fault_admittance, .fault_type = two_phase_to_ground, .fault_phase = FaultPhase::bc},
+            };
+            auto const double_output = solver.run_short_circuit(y_bus, double_input);
+            check_close<asymmetric_t>(double_output.u_bus[0], expected_u);
+            check_close<asymmetric_t>(double_output.fault[0].i_fault, 0.5 * expected_i);
+            check_close<asymmetric_t>(double_output.fault[1].i_fault, 0.5 * expected_i);
+            check_close<asymmetric_t>(double_output.source[0].i, expected_i);
+        });
+    }
+
+    SUBCASE("Three phase and two phase solid faults") {
+        run_all_combinations([&](auto const& y_bus, auto& solver, double voltage_factor, DoubleComplex const& z1,
+                                 DoubleComplex const& /* z0 */, auto const& calc_u_bus) {
+            ComplexValue<asymmetric_t> const expected_3ph{voltage_factor / z1};
+            auto const input_3ph = create_sc_test_input(three_phase, FaultPhase::abc, solid_fault_admittance,
+                                                        voltage_factor, single_fault_bus);
+            auto const output_3ph = solver.run_short_circuit(y_bus, input_3ph);
+            check_close<asymmetric_t>(output_3ph.u_bus[0], ComplexValue<asymmetric_t>{0.0});
+            check_close<asymmetric_t>(output_3ph.fault[0].i_fault, expected_3ph);
+            check_close<asymmetric_t>(output_3ph.source[0].i, expected_3ph);
+
+            DoubleComplex const i_2ph = (voltage_factor * (a * a - a)) / (2.0 * z1);
+            ComplexValue<asymmetric_t> const expected_2ph{0.0, i_2ph, -i_2ph};
+            auto const input_2ph = create_sc_test_input(two_phase, FaultPhase::bc, solid_fault_admittance,
+                                                        voltage_factor, single_fault_bus);
+            auto const output_2ph = solver.run_short_circuit(y_bus, input_2ph);
+            check_close<asymmetric_t>(output_2ph.u_bus[0], calc_u_bus(expected_2ph));
+            check_close<asymmetric_t>(output_2ph.fault[0].i_fault, expected_2ph);
+            check_close<asymmetric_t>(output_2ph.source[0].i, expected_2ph);
+        });
+    }
+}
+
 } // namespace power_grid_model::math_solver
